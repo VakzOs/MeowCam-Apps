@@ -12,9 +12,7 @@ on:
       ref:
         description: Branche de MeowCam. Autre que main, compile un essai en brouillon, que ni le site ni l'app ne montrent.
         default: main
-  # Filet de sécurité si personne ne le lance après une fusion. Une version ratée n'est pas réessayée : la lancer à la main.
-  schedule:
-    - cron: "41 * * * *"
+  # Rien de programmé tant que la connexion à l'app n'est pas prête : une version ne sort que lancée à la main.
 
 permissions: {}
 
