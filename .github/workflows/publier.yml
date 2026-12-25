@@ -1,0 +1,134 @@
+# Compile MeowCam à partir du dépôt privé VakzOs/MeowCam et range les installateurs dans SES Releases, privées : le site
+# les y prend pour les comptes autorisés et pour les mises à jour. Rien n'est téléchargeable ici.
+# Ce dépôt est public pour que la compilation soit gratuite. Tout ce qu'il montre est public, donc : pas de code, pas de
+# fichier joint, pas de cache, jamais le commit compilé (le site donne l'installateur à qui le connaît), et le détail de la compilation part dans la Release privée (journal-<système>.txt) si elle rate.
+# Secret SOURCE_TOKEN : jeton limité à VakzOs/MeowCam, « Contents : Read and write ».
+# Numéro de src-tauri/tauri.conf.json déjà publié : rien ne se passe.
+name: Publier
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branche de MeowCam. Autre que main, compile un essai en brouillon, que ni le site ni l'app ne montrent.
+        default: main
+  # Filet de sécurité si personne ne le lance après une fusion. Une version ratée n'est pas réessayée : la lancer à la main.
+  schedule:
+    - cron: "41 * * * *"
+
+permissions: {}
+
+concurrency: publier
+
+env:
+  SOURCE: VakzOs/MeowCam
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          sha=$(gh api "repos/$SOURCE/commits/$REF" --jq .sha)
+          echo "::add-mask::$sha"
+          version=$(gh api "repos/$SOURCE/contents/src-tauri/tauri.conf.json?ref=$sha" -H 'Accept: application/vnd.github.raw' | jq -er .version)
+          if [ "$REF" = main ]; then tag="v$version"; else tag="essai-$version-${REF##*/}"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          deja=$(gh api "repos/$SOURCE/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"$tag\") | \"\(.draft) \(.target_commitish)\"")
+          case "$deja" in
+            "") gh release create "$tag" -R "$SOURCE" --draft --target "$sha" --title "$tag" --notes "" ;;
+            false*) echo "$tag est déjà publiée."; exit 0 ;;
+            "true $sha") if [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "$tag a déjà été essayée."; exit 0; fi ;;
+            true*) gh release edit "$tag" -R "$SOURCE" --target "$sha" ;;
+          esac
+          echo "new=yes" >> "$GITHUB_OUTPUT"
+
+  compiler:
+    needs: version
+    if: needs.version.outputs.new
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24.04 : onnxruntime (ort) demande glibc 2.38, la 22.04 ne lie plus.
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      # Pas actions/checkout : il écrit le commit et son message dans le journal. MC_BUILD : ce commit, que l'app montre au
+      # site pour avoir droit aux mises à jour (src-tauri/src/maj.rs).
+      - name: Code de MeowCam
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          sha=$(gh api "repos/$SOURCE/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .target_commitish")
+          [[ $sha =~ ^[0-9a-f]{40}$ ]]
+          echo "::add-mask::$sha"
+          gh api "repos/$SOURCE/tarball/$sha" > "$RUNNER_TEMP/code.tgz"
+          tar xzf - --strip-components=1 < "$RUNNER_TEMP/code.tgz"
+          echo "MC_BUILD=$sha" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dépendances Linux
+        if: runner.os == 'Linux'
+        run: |
+          apt="sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=5"
+          $apt update
+          $apt install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libclang-dev
+      - name: Essais
+        run: (npm ci && npm test) >> "$RUNNER_TEMP/journal.txt" 2>&1
+      - name: Application
+        run: npx tauri build >> "$RUNNER_TEMP/journal.txt" 2>&1
+      # Installateur à la DA (setup/) : embarque l'installateur NSIS ci-dessus (MC_SETUP) et le lance en silence.
+      # Publié sous le nom de l'installateur NSIS (MeowCam_<version>_x64-setup.exe).
+      - name: Installateur Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $nsis = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $env:MC_SETUP = $nsis.FullName
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          Push-Location setup
+          @{ version = $version } | ConvertTo-Json | Set-Content version.json
+          npx tauri build --no-bundle --config version.json *>> "$env:RUNNER_TEMP/journal.txt"
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
+          New-Item -ItemType Directory -Force installateur | Out-Null
+          Copy-Item setup/src-tauri/target/release/meowcam-setup.exe "installateur/$($nsis.Name)"
+      - name: Range les installateurs dans MeowCam
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          shopt -s nullglob
+          gh release upload "$TAG" -R "$SOURCE" --clobber \
+            installateur/*.exe src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/appimage/*.AppImage
+          gh release delete-asset "$TAG" "journal-$RUNNER_OS.txt" -R "$SOURCE" --yes 2>/dev/null || true
+      - name: Range le journal de l'échec dans MeowCam
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          touch "$RUNNER_TEMP/journal.txt"; mv "$RUNNER_TEMP/journal.txt" "journal-$RUNNER_OS.txt"
+          gh release upload "$TAG" "journal-$RUNNER_OS.txt" -R "$SOURCE" --clobber
+
+  # Seulement si Windows et Linux ont réussi : personne ne se voit proposer une version à moitié faite.
+  publier:
+    needs: [version, compiler]
+    if: startsWith(needs.version.outputs.tag, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release edit "${{ needs.version.outputs.tag }}" -R "$SOURCE" --draft=false --latest
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
