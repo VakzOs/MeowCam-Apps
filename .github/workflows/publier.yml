@@ -3,6 +3,8 @@
 # Ce dépôt est public pour que la compilation soit gratuite. Tout ce qu'il montre est public, donc : pas de code, pas de
 # fichier joint, pas de cache, jamais le commit compilé (le site donne l'installateur à qui le connaît), et le détail de la compilation part dans la Release privée (journal-<système>.txt) si elle rate.
 # Secret SOURCE_TOKEN : jeton limité à VakzOs/MeowCam, « Contents : Read and write ».
+# Actions d'autres dépôts : figées sur un commit, jamais une étiquette, que leur auteur (ou un voleur de son compte) peut déplacer.
+# Elles tournent sur la machine qui fabrique les installateurs, à côté de SOURCE_TOKEN.
 # Numéro de src-tauri/tauri.conf.json déjà publié : rien ne se passe.
 name: Publier
 
@@ -74,11 +76,12 @@ jobs:
           gh api "repos/$SOURCE/tarball/$sha" > "$RUNNER_TEMP/code.tgz"
           tar xzf - --strip-components=1 < "$RUNNER_TEMP/code.tgz"
           echo "MC_BUILD=$sha" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           package-manager-cache: false
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Dépendances Linux
         if: runner.os == 'Linux'
         run: |
@@ -127,6 +130,7 @@ jobs:
     if: startsWith(needs.version.outputs.tag, 'v')
     runs-on: ubuntu-latest
     steps:
-      - run: gh release edit "${{ needs.version.outputs.tag }}" -R "$SOURCE" --draft=false --latest
+      - run: gh release edit "$TAG" -R "$SOURCE" --draft=false --latest
         env:
           GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
