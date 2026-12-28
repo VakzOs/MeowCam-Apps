@@ -3,6 +3,8 @@
 # Ce dépôt est public pour que la compilation soit gratuite. Tout ce qu'il montre est public, donc : pas de code, pas de
 # fichier joint, pas de cache, jamais le commit compilé (le site donne l'installateur à qui le connaît), et le détail de la compilation part dans la Release privée (journal-<système>.txt) si elle rate.
 # Secret SOURCE_TOKEN : jeton limité à VakzOs/MeowCam, « Contents : Read and write ».
+# Secret CLE_SIGNATURE : clé privée de MeowSofts, qui signe l'installateur Windows. L'app refuse une mise à jour sans signature :
+# le serveur du site, qui n'a pas cette clé, ne peut pas en faire installer une fausse. Elle ne passe jamais dans la tâche qui compile.
 # Actions d'autres dépôts : figées sur un commit, jamais une étiquette, que leur auteur (ou un voleur de son compte) peut déplacer.
 # Elles tournent sur la machine qui fabrique les installateurs, à côté de SOURCE_TOKEN.
 # Numéro de src-tauri/tauri.conf.json déjà publié : rien ne se passe.
@@ -48,6 +50,16 @@ jobs:
             true*) gh release edit "$tag" -R "$SOURCE" --target "$sha" ;;
           esac
           echo "new=yes" >> "$GITHUB_OUTPUT"
+      # Une version signée avec une autre clé serait refusée par toutes les apps : contrôlé avant de compiler.
+      - name: Contrôle la clé de signature
+        if: steps.v.outputs.new && startsWith(steps.v.outputs.tag, 'v')
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          CLE_SIGNATURE: ${{ secrets.CLE_SIGNATURE }}
+        run: |
+          gh api "repos/$SOURCE/contents/cle-maj.der" -H 'Accept: application/vnd.github.raw' > attendue.der
+          printf '%s\n' "$CLE_SIGNATURE" | openssl pkey -pubout -outform DER > trouvee.der 2>/dev/null || true
+          cmp -s attendue.der trouvee.der || { echo "::error::Le secret CLE_SIGNATURE est absent ou n'est pas la clé privée de cle-maj.der."; exit 1; }
 
   compiler:
     needs: version
@@ -129,8 +141,18 @@ jobs:
     needs: [version, compiler]
     if: startsWith(needs.version.outputs.tag, 'v')
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - run: gh release edit "$TAG" -R "$SOURCE" --draft=false --latest
+      - name: Signe l'installateur Windows
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
-          TAG: ${{ needs.version.outputs.tag }}
+          CLE_SIGNATURE: ${{ secrets.CLE_SIGNATURE }}
+        run: |
+          gh release download "$TAG" -R "$SOURCE" -p '*-setup.exe'
+          setup=$(ls *-setup.exe)
+          printf '%s\n' "$CLE_SIGNATURE" > cle.pem
+          printf 'MeowCam %s %s' "${TAG#v}" "$(sha256sum "$setup" | cut -d' ' -f1)" > message
+          openssl pkeyutl -sign -rawin -inkey cle.pem -in message -out "$setup.sig"
+          gh release upload "$TAG" "$setup.sig" -R "$SOURCE" --clobber
+      - run: gh release edit "$TAG" -R "$SOURCE" --draft=false --latest
